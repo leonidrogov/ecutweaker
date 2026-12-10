@@ -1,0 +1,230 @@
+diff --git a/EcuTweaker/src/main/java/org/quark/dr/canapp/MainActivity.java b/EcuTweaker/src/main/java/org/quark/dr/canapp/MainActivity.java
+index 0d4847c..0a0a2ca 100644
+--- a/EcuTweaker/src/main/java/org/quark/dr/canapp/MainActivity.java
++++ b/EcuTweaker/src/main/java/org/quark/dr/canapp/MainActivity.java
+@@ -1281,6 +1281,13 @@ public class MainActivity extends AppCompatActivity {
+                 error = e.getMessage();
+                 Log.e("MainActivity", "Database loading failed", e);
+                 resultEcuFile = "";
++            } catch (Exception e) {
++                // DatabaseException is caught above; anything else coming
++                // from the database/zip layer must not kill the app process
++                // (worker thread NPE -> "FATAL EXCEPTION pool-3-thread-1").
++                error = "Unexpected error: " + e.getClass().getSimpleName() + " - " + e.getMessage();
++                Log.e("MainActivity", "Unexpected database loading failure", e);
++                resultEcuFile = "";
+             }
+ 
+             // Post result back to main thread
+diff --git a/ecu/src/main/java/org/quark/dr/ecu/EcuDatabase.java b/ecu/src/main/java/org/quark/dr/ecu/EcuDatabase.java
+index 615b234..0156f52 100644
+--- a/ecu/src/main/java/org/quark/dr/ecu/EcuDatabase.java
++++ b/ecu/src/main/java/org/quark/dr/ecu/EcuDatabase.java
+@@ -394,22 +394,27 @@ public class EcuDatabase {
+         /*
+          * If index is already made, use it
+          * Also check files exists and timestamps to force [re]scan
++         * The index is only trusted when it actually contains the requested
++         * entries: an ecu.idx left over from another (older) ecu.zip passes
++         * the timestamp check but misses entries, which used to end in a
++         * NullPointerException inside ZipFileSystem.
+          */
+-        if (indexFile.exists() && (indexTimeStamp > ecuTimeStamp) && m_zipFileSystem.importZipEntries()) {
+-            bytes = m_zipFileSystem.getZipFile("db.json");
+-            if (bytes.isEmpty()) {
+-                throw new DatabaseException("Database (db.json) file not found");
+-            }
+-        } else {
++        boolean indexUsable = false;
++        if (indexFile.exists() && (indexTimeStamp > ecuTimeStamp) && m_zipFileSystem.importZipEntries())
++            indexUsable = m_zipFileSystem.fileExists("db.json");
++
++        if (!indexUsable) {
+             /*
+-             * Else create it
++             * Stale, corrupt or foreign index: rescan the archive and
++             * overwrite the index file.
+              */
+             m_zipFileSystem.getZipEntries();
+             m_zipFileSystem.exportZipEntries();
+-            bytes = m_zipFileSystem.getZipFile("db.json");
+-            if (bytes.isEmpty()) {
+-                throw new DatabaseException("Database (db.json) file not found");
+-            }
++        }
++
++        bytes = m_zipFileSystem.getZipFile("db.json");
++        if (bytes.isEmpty()) {
++            throw new DatabaseException("Database (db.json) file not found");
+         }
+ 
+         JSONObject jsonRootObject;
+diff --git a/ecu/src/main/java/org/quark/dr/ecu/ZipFileSystem.java b/ecu/src/main/java/org/quark/dr/ecu/ZipFileSystem.java
+index 8c083f5..afec26f 100644
+--- a/ecu/src/main/java/org/quark/dr/ecu/ZipFileSystem.java
++++ b/ecu/src/main/java/org/quark/dr/ecu/ZipFileSystem.java
+@@ -4,6 +4,8 @@ import org.json.JSONArray;
+ import org.json.JSONObject;
+ 
+ import java.io.BufferedReader;
++import java.io.ByteArrayOutputStream;
++import java.io.File;
+ import java.io.FileInputStream;
+ import java.io.FileReader;
+ import java.io.FileWriter;
+@@ -39,7 +41,24 @@ public class ZipFileSystem {
+     public boolean importZipEntries() {
+         try {
+             JSONArray mainJson = new JSONArray(readFile(m_indexFile));
+-            for (int i = 0; i < mainJson.length(); ++i) {
++            if (mainJson.length() == 0)
++                return false;
++
++            /*
++             * New format indexes embed the zip file size the index was built
++             * from: reject an index which does not match the current ecu.zip
++             * (stale index left over from another database) or indexes in the
++             * old format (no meta information -> force one rescan).
++             */
++            JSONObject firstEntry = mainJson.getJSONObject(0);
++            File zipFile = new File(m_zipFilePath);
++            if (!firstEntry.has("meta"))
++                return false;
++            JSONObject meta = firstEntry.getJSONObject("meta");
++            if (meta.getLong("zipsize") != zipFile.length())
++                return false;
++
++            for (int i = 1; i < mainJson.length(); ++i) {
+                 JSONObject zipEntryJson = mainJson.getJSONObject(i);
+                 CustomZipEntry ze = new CustomZipEntry();
+                 ze.pos = zipEntryJson.getLong("pos");
+@@ -58,6 +77,14 @@ public class ZipFileSystem {
+     public void exportZipEntries() {
+         Iterator zeit = m_directoryEntries.entrySet().iterator();
+         JSONArray mainJson = new JSONArray();
++        try {
++            JSONObject meta = new JSONObject();
++            meta.put("zipsize", new File(m_zipFilePath).length());
++            mainJson.put(new JSONObject().put("meta", meta));
++        } catch (Exception e) {
++            e.printStackTrace();
++            return;
++        }
+         while (zeit.hasNext()) {
+             HashMap.Entry pair = (HashMap.Entry) zeit.next();
+             JSONObject jsonEntry = new JSONObject();
+@@ -98,14 +125,22 @@ public class ZipFileSystem {
+                 if (ze.isDirectory())
+                     continue;
+                 String filename = ze.getName();
+-                long offset = 30 + ze.getName().length() + (ze.getExtra() != null ? ze.getExtra().length : 0);
+-                pos += offset;
+-                CustomZipEntry cze = new CustomZipEntry();
+-                cze.pos = pos;
+-                cze.compressedSize = ze.getCompressedSize();
+-                cze.uncompressedSize = ze.getSize();
+-                m_directoryEntries.put(filename, cze);
+-                pos += cze.compressedSize;
++                long offset = 30 + filename.getBytes("UTF-8").length + (ze.getExtra() != null ? ze.getExtra().length : 0);
++                // Entries using a trailing data descriptor report -1 sizes:
++                // the offset arithmetic cannot be trusted from there on, so
++                // remaining entries are not indexed (they will be read with
++                // the sequential fallback instead).
++                if (pos >= 0 && ze.getCompressedSize() >= 0 && ze.getSize() >= 0) {
++                    pos += offset;
++                    CustomZipEntry cze = new CustomZipEntry();
++                    cze.pos = pos;
++                    cze.compressedSize = ze.getCompressedSize();
++                    cze.uncompressedSize = ze.getSize();
++                    m_directoryEntries.put(filename, cze);
++                    pos += cze.compressedSize;
++                } else {
++                    pos = -1;
++                }
+             }
+         } catch (IOException e) {
+             e.printStackTrace();
+@@ -126,25 +161,79 @@ public class ZipFileSystem {
+     }
+ 
+     public byte[] getZipFileAsBytes(String filename) {
++        byte[] array = getZipFileFromIndex(filename);
++        if (array != null)
++            return array;
++
++        /*
++         * Index miss (stale index built from another ecu.zip, missing entry)
++         * or fast-path decompression issue: fall back to a safe sequential
++         * extraction instead of crashing.
++         */
++        return getZipFileSequential(filename);
++    }
++
++    private byte[] getZipFileFromIndex(String filename) {
+         try {
+-            long pos = m_directoryEntries.get(filename).pos;
+-            long compressedSize = m_directoryEntries.get(filename).compressedSize;
+-            long realSize = m_directoryEntries.get(filename).uncompressedSize;
++            CustomZipEntry entry = m_directoryEntries.get(filename);
++            if (entry == null || entry.compressedSize < 0 || entry.uncompressedSize < 0)
++                return null;
++            long pos = entry.pos;
++            long compressedSize = entry.compressedSize;
++            long realSize = entry.uncompressedSize;
+             byte[] array = new byte[(int) compressedSize];
+             FileInputStream zip_is = new FileInputStream(m_zipFilePath);
+             zip_is.getChannel().position(pos);
+             zip_is.read(array, 0, (int) compressedSize);
++            zip_is.close();
+             Inflater inflater = new Inflater(true);
+             inflater.setInput(array, 0, (int) compressedSize);
+             byte[] result = new byte[(int) realSize];
+-            inflater.inflate(result);
++            int inflated = 0;
++            while (!inflater.finished() && inflated < (int) realSize) {
++                int n = inflater.inflate(result, inflated, (int) realSize - inflated);
++                if (n == 0)
++                    break;
++                inflated += n;
++            }
+             inflater.end();
++            if (inflated != (int) realSize || !inflater.finished())
++                return null;
+             return result;
+         } catch (IOException e) {
+             e.printStackTrace();
+             return null;
+         } catch (DataFormatException e) {
+             e.printStackTrace();
++            return null;
++        }
++    }
++
++    private byte[] getZipFileSequential(String filename) {
++        ZipInputStream zis = null;
++        try {
++            zis = new ZipInputStream(new FileInputStream(m_zipFilePath));
++            ZipEntry ze;
++            while ((ze = zis.getNextEntry()) != null) {
++                if (ze.isDirectory() || !ze.getName().equals(filename))
++                    continue;
++                ByteArrayOutputStream baos = new ByteArrayOutputStream();
++                byte[] buffer = new byte[65536];
++                int n;
++                while ((n = zis.read(buffer)) > 0)
++                    baos.write(buffer, 0, n);
++                return baos.toByteArray();
++            }
++        } catch (IOException e) {
++            e.printStackTrace();
++        } finally {
++            if (zis != null) {
++                try {
++                    zis.close();
++                } catch (IOException e) {
++                    e.printStackTrace();
++                }
++            }
+         }
+         return null;
+     }
